@@ -1,18 +1,23 @@
 import { ChatOpenAI } from "@langchain/openai";
-import { TavilySearch } from "@langchain/tavily";
-import { HumanMessage, AIMessage } from "@langchain/core/messages";
-import { MemorySaver } from "@langchain/langgraph";
 import { ToolNode } from "@langchain/langgraph/prebuilt";
-import { createReactAgent } from "@langchain/langgraph/prebuilt";
+import getMyLetterboxdMovies from "./tools/get-letterboxd-movies.js";
 import { StateGraph, MessagesAnnotation } from "@langchain/langgraph";
+import {
+  AIMessage,
+  AIMessageChunk,
+  HumanMessage,
+} from "@langchain/core/messages";
+import { RunnableConfig } from "@langchain/core/runnables";
+import { concat } from "@langchain/core/utils/stream";
+
 import "dotenv/config";
 
 export async function runAgent() {
-  const tools = [new TavilySearch({ maxResults: 5 })];
+  const tools = [getMyLetterboxdMovies];
   const toolNode = new ToolNode(tools);
 
   const model = new ChatOpenAI({
-    model: "gpt-4o-mini",
+    model: "gpt-4.1",
     temperature: 0,
   }).bindTools(tools);
 
@@ -21,10 +26,10 @@ export async function runAgent() {
 
     // If the LLM makes a tool call, then we route to the "tools" node
     if (lastMessage.tool_calls?.length) {
-      return "tools";
+      return "continue";
     }
     // Otherwise, we stop (reply to the user) using the special "__end__" node
-    return "__end__";
+    return "end";
   }
 
   // Define the function that calls the model
@@ -35,29 +40,45 @@ export async function runAgent() {
     return { messages: [response] };
   }
 
+  // This is the new first - the first call of the model we want to explicitly hard-code some action
+  const firstNode = async () => {
+    return {
+      messages: [
+        new AIMessage({
+          content: "",
+          tool_calls: [
+            {
+              name: "get_my_letterboxd_movies",
+              args: {
+                username: "dannuzo",
+              },
+              id: "tool_abcd123",
+            },
+          ],
+        }),
+      ],
+    };
+  };
+
   // Define a new graph
   const workflow = new StateGraph(MessagesAnnotation)
+    //nodes
+    .addNode("first_node", firstNode)
     .addNode("agent", callModel)
-    .addEdge("__start__", "agent") // __start__ is a special name for the entrypoint
     .addNode("tools", toolNode)
+    //edges
+    .addEdge("__start__", "first_node")
+    .addEdge("first_node", "tools")
     .addEdge("tools", "agent")
-    .addConditionalEdges("agent", shouldContinue);
+    .addConditionalEdges("agent", shouldContinue, {
+      continue: "tools",
+      end: "__end__",
+    });
 
-  // Finally, we compile it into a LangChain Runnable.
   const app = workflow.compile();
 
-  // Use the agent
-  const finalState = await app.invoke({
-    messages: [new HumanMessage("what is the weather in sf")],
+  const result = await app.invoke({
+    messages: [new HumanMessage("what movies do I like?")],
   });
-  console.log(finalState.messages[finalState.messages.length - 1].content);
-
-  const nextState = await app.invoke({
-    // Including the messages from the previous run gives the LLM context.
-    // This way it knows we're asking about the weather in NY
-    messages: [...finalState.messages, new HumanMessage("what about ny")],
-  });
-  console.log(nextState.messages[nextState.messages.length - 1].content);
+  return result;
 }
-
-runAgent().catch(console.error);
